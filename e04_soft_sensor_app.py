@@ -49,6 +49,8 @@ AREA_OUT = math.pi * DO_M * L_M * NT
 # They are not substitutes for the temperature-dependent project correlations.
 CP_CRUDE = 2300.0  # J kg-1 K-1, illustrative crude-oil value
 CP_SS4 = 2500.0   # J kg-1 K-1, illustrative SS4 value
+
+
 # ---------------------------- 3D visualization -------------------------------
 def build_3d_geometry(rf=0.0):
     """
@@ -105,7 +107,8 @@ def build_3d_geometry(rf=0.0):
             if y * y + z * z <= bundle_limit * bundle_limit:
                 tube_y.append(y)
                 tube_z.append(z)
-# Keep the nominal tube count, if the schematic packing provides enough.
+
+    # Keep the nominal tube count, if the schematic packing provides enough.
     tube_y = tube_y[:NT]
     tube_z = tube_z[:NT]
 
@@ -130,7 +133,8 @@ def build_3d_geometry(rf=0.0):
             hoverinfo="skip",
         )
     )
-# Simplified transverse baffle plates with a central window.
+
+    # Simplified transverse baffle plates with a central window.
     # These are visual indicators only, not exact baffle cut/spacing geometry.
     baffle_count = 9
     baffle_x_positions = np.linspace(
@@ -153,7 +157,8 @@ def build_3d_geometry(rf=0.0):
             | (window_side * y_baffle < -shell_radius * 0.15)
         )
         z_plot = np.where(mask, z_baffle, np.nan)
-       fig.add_trace(
+
+        fig.add_trace(
             go.Surface(
                 x=np.full_like(y_baffle, x_pos),
                 y=y_baffle,
@@ -195,6 +200,8 @@ def countercurrent_effectiveness(ntu: float, cr: float) -> float:
         return ntu / (1.0 + ntu)
     e = math.exp(-ntu * (1.0 - cr))
     return (1.0 - e) / (1.0 - cr * e)
+
+
 def simulate_exchanger(
     crude_flow: float,
     ss4_flow: float,
@@ -226,7 +233,8 @@ def simulate_exchanger(
     ua = u_dirty * AREA_OUT
     ntu = ua / c_min
     eps = countercurrent_effectiveness(ntu, cr)
-q_max = c_min * (crude_in_c - ss4_in_c)
+
+    q_max = c_min * (crude_in_c - ss4_in_c)
     duty_w = eps * q_max
     crude_out_c = crude_in_c - duty_w / c_hot
     ss4_out_c = ss4_in_c + duty_w / c_cold
@@ -257,6 +265,8 @@ def lmtd_countercurrent(hot_in, hot_out, cold_in, cold_out):
     if ratio <= 0:
         return None
     return (dt1 - dt2) / math.log(ratio)
+
+
 def estimate_fouling_from_measurements(
     crude_flow,
     ss4_flow,
@@ -310,6 +320,8 @@ def estimate_fouling_from_measurements(
         "u_clean": u_clean_from_baseline,
         "rf_est": rf_est,
     }
+
+
 # ---------------------------- Soft-sensor training ---------------------------
 @st.cache_resource(show_spinner="Preparing the synthetic clean-baseline models...")
 def train_clean_baseline_models():
@@ -370,6 +382,8 @@ def train_clean_baseline_models():
     model_crude.fit(x, y_crude)
     model_ss4.fit(x, y_ss4)
     return model_crude, model_ss4
+
+
 # -------------------------------- User interface -----------------------------
 st.title("E04 Heat Exchanger Digital Twin")
 st.caption(
@@ -430,7 +444,8 @@ if mode == "Prediction mode":
             ss4_in_c=crude_in_c,
             fouling_resistance=rf_input,
         )
-       st.subheader("3D Heat Exchanger Visualization")
+
+        st.subheader("3D Heat Exchanger Visualization")
         fig_3d = build_3d_geometry(rf_input)
         st.plotly_chart(
             fig_3d,
@@ -482,7 +497,8 @@ else:
         "Measured SS4 outlet temperature (°C)",
         min_value=0.0, max_value=450.0, value=211.97, step=0.5
     )
-try:
+
+    try:
         model_crude, model_ss4 = train_clean_baseline_models()
         x_input = np.array(
             [[crude_flow, ss4_flow, crude_in_c, ss4_in_c]], dtype=float
@@ -540,7 +556,8 @@ try:
                 "At least one operating input is outside the synthetic training "
                 "range. Clean-baseline predictions may be unreliable."
             )
-result_table = pd.DataFrame(
+
+        result_table = pd.DataFrame(
             {
                 "Quantity": [
                     "Clean crude outlet prediction (°C)",
