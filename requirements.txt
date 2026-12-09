@@ -1,7 +1,6 @@
 streamlit
 numpy
 pandas
-scipy
-scikit-learn
 xgboost
-matplotlib
+scikit-learn
+plotly
