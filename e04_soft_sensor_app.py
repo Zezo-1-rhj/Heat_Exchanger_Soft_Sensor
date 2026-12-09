@@ -24,6 +24,7 @@ import traceback
 import numpy as np
 import pandas as pd
 import streamlit as st
+import plotly.graph_objects as go
 
 # ---------------------------- Page configuration ----------------------------
 st.set_page_config(
@@ -46,6 +47,107 @@ AREA_OUT = math.pi * DO_M * L_M * NT
 CP_CRUDE = 2300.0  # J kg-1 K-1, illustrative crude-oil value
 CP_SS4 = 2500.0   # J kg-1 K-1, illustrative SS4 value
 
+
+def build_3d_geometry(rf=0.0):
+
+    fig = go.Figure()
+
+    radius = 1.270 / 2
+    length = L_M
+    tube_radius = DO_M / 2
+
+    # Transparent shell
+    theta = np.linspace(0, 2*np.pi, 30)
+    z = np.linspace(0, length, 12)
+    TH, Z = np.meshgrid(theta, z)
+
+    fig.add_trace(go.Surface(
+        x=radius*np.cos(TH),
+        y=radius*np.sin(TH),
+        z=Z,
+        opacity=0.12,
+        colorscale=[[0, "lightblue"], [1, "lightblue"]],
+        showscale=False,
+        name="Shell"
+    ))
+
+    # Schematic triangular tube arrangement
+    pitch = 1.25 * DO_M
+    spacing = pitch * np.sqrt(3) / 2
+    bundle_radius = radius * 0.85
+
+    positions = []
+
+    for row in range(-int(bundle_radius/spacing),
+                     int(bundle_radius/spacing)+1):
+        for col in range(-int(bundle_radius/pitch),
+                         int(bundle_radius/pitch)+1):
+
+            x = col*pitch + (row % 2)*pitch/2
+            y = row*spacing
+
+            if x*x + y*y <= bundle_radius**2:
+                positions.append((x, y))
+
+    positions.sort(key=lambda v: v[0]**2 + v[1]**2)
+    positions = positions[:NT]
+
+    # All tube centre-lines in a single trace
+    tx, ty, tz = [], [], []
+
+    for x, y in positions:
+        tx.extend([x, x, None])
+        ty.extend([y, y, None])
+        tz.extend([0, length, None])
+
+    fig.add_trace(go.Scatter3d(
+        x=tx,
+        y=ty,
+        z=tz,
+        mode="lines",
+        line=dict(color="darkorange", width=3),
+        name="Tube bundle"
+    ))
+
+    # Simplified segmental baffles
+    grid = np.linspace(-radius, radius, 30)
+    BX, BY = np.meshgrid(grid, grid)
+    inside = BX**2 + BY**2 <= radius**2
+
+    for i in range(9):
+        zb = (i+1)*length/10
+
+        if i % 2 == 0:
+            mask = inside & (BY <= 0.30*radius)
+        else:
+            mask = inside & (BY >= -0.30*radius)
+
+        BZ = np.where(mask, zb, np.nan)
+
+        fig.add_trace(go.Surface(
+            x=BX,
+            y=BY,
+            z=BZ,
+            opacity=0.3,
+            colorscale=[[0, "gray"], [1, "gray"]],
+            showscale=False,
+            name="Baffles" if i == 0 else None,
+            showlegend=(i == 0)
+        ))
+
+    fig.update_layout(
+        title=f"E04 Heat Exchanger — Fouling Resistance: {rf:.6f} m²K/W",
+        height=650,
+        margin=dict(l=0, r=0, t=50, b=0),
+        scene=dict(
+            xaxis_title="Width (m)",
+            yaxis_title="Height (m)",
+            zaxis_title="Length (m)",
+            aspectmode="data"
+        )
+    )
+
+    return fig
 
 # ---------------------------- Calculation functions -------------------------
 def countercurrent_effectiveness(ntu: float, cr: float) -> float:
@@ -303,7 +405,16 @@ if mode == "Prediction mode":
             fouling_resistance=rf_input,
         )
         # Map the internal hot stream (SS4) and cold stream (crude) back to labels.
-        col1, col2, col3 = st.columns(3)
+       st.subheader("3D Heat Exchanger Visualization")
+
+fig_3d = build_3d_geometry(rf_input)
+
+st.plotly_chart(
+    fig_3d,
+    use_container_width=True,
+    config={"scrollZoom": True}
+) 
+       col1, col2, col3 = st.columns(3)
         col1.metric("Predicted crude outlet", f'{result["ss4_out_c"]:.2f} °C')
         col2.metric("Predicted SS4 outlet", f'{result["crude_out_c"]:.2f} °C')
         col3.metric("Heat duty", f'{result["duty_mw"]:.3f} MW')
