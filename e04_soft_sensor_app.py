@@ -703,19 +703,8 @@ if mode == "Prediction mode":
             fouling_resistance=rf_input,
         )
 
-        st.subheader("3D Heat Exchanger Visualization")
-        p_geometry = Params(mt=crude_flow, ms=ss4_flow,
-                            Tti=crude_in_c + 273.15, Tsi=ss4_in_c + 273.15)
-        geom_now = model_b_geometry(p_geometry, rf_input)
-        fig_3d = build_3d_geometry(
-            rf_input, deposit_mm=geom_now["delta"] * 1000.0,
-            effective_id_mm=geom_now["de"] * 1000.0
-        )
-        st.plotly_chart(
-            fig_3d,
-            use_container_width=True,
-            config={"scrollZoom": True},
-        )
+        # The single shared 3D exchanger visualization is displayed in the
+        # Model B fouling/cleaning section below, avoiding a duplicate figure.
 
         # Map the internal hot stream (SS4) and cold stream (crude) back to labels.
         col1, col2, col3 = st.columns(3)
@@ -875,6 +864,27 @@ st.write(
     "both the economic optimum and the operating-limit interval."
 )
 
+st.subheader("Reference optimization results from the CEP presentation")
+benchmark_df = pd.DataFrame({
+    "Optimization result": [
+        "Economic optimum — baseline",
+        "Minimum-duty constrained case",
+        "Joint flow-rate and cleaning optimization",
+    ],
+    "Crude flow (kg/s)": [45.0, 45.0, 60.0],
+    "Cleaning interval (days)": [78, 53, 48],
+    "Interpretation": [
+        "Minimum average cost at baseline conditions",
+        "45 kg/s with 5 MW minimum duty and 0.50 bar maximum tube-side ΔP",
+        "Best feasible point in the tested flow/interval grid",
+    ],
+})
+st.dataframe(benchmark_df, use_container_width=True, hide_index=True)
+st.caption(
+    "These are three reported presentation benchmarks. They are shown for "
+    "comparison and are not all recalculated for every user-selected flow rate."
+)
+
 cleaning_basis = st.selectbox(
     "Cleaning recommendation basis",
     [
@@ -941,34 +951,57 @@ try:
     st.caption(basis_text)
 
     # Current fouling state and thermal/hydraulic performance.
-    st.subheader("Current Model B fouling state")
+    st.subheader("Fouling monitoring — Model B")
+    st.caption(
+        "These values are calculated from the Model B fouling trajectory "
+        "using the selected operating conditions and the entered operating age."
+    )
     a, b, c, d = st.columns(4)
-    a.metric("Estimated model Rf", f"{current_rf:.6g} m² K/W")
-    b.metric("Deposit thickness", f'{current_geometry["delta"]*1000:.4f} mm')
-    c.metric("Effective tube ID", f'{current_geometry["de"]*1000:.3f} mm')
-    d.metric("Current heat duty", f'{current_state["Q"]/1e6:.3f} MW')
+    a.metric("Fouling resistance, Rf", f"{current_rf:.6e} m² K/W")
+    b.metric("Deposit thickness, δ", f'{current_geometry["delta"]*1000:.4f} mm')
+    c.metric("Effective tube inside diameter", f'{current_geometry["de"]*1000:.3f} mm')
+    d.metric("Operating age", f"{int(elapsed_days)} days")
 
-    a, b = st.columns(2)
-    a.metric("Overall heat-transfer coefficient", f'{current_state["U"]:.1f} W/m² K')
-    b.metric("Tube-side pressure drop", f'{current_state["dP"]/1e5:.3f} bar')
+    a, b, c = st.columns(3)
+    a.metric("Heat duty", f'{current_state["Q"]/1e6:.3f} MW')
+    b.metric("Overall heat-transfer coefficient, U", f'{current_state["U"]:.1f} W/m² K')
+    c.metric("Tube-side pressure drop", f'{current_state["dP"]/1e5:.3f} bar')
 
-    # Fouling trajectory chart.
+    # Plot both fouling resistance and deposit thickness from the same
+    # Model B trajectory so the two quantities can be interpreted together.
     trajectory_fig = go.Figure()
     trajectory_fig.add_trace(go.Scatter(
         x=model_b["t"], y=model_b["Rf"],
-        mode="lines", name="Fouling resistance"
+        mode="lines", name="Fouling resistance, Rf (m² K/W)"
     ))
     trajectory_fig.add_vline(
         x=float(elapsed_days), line_dash="dash",
-        annotation_text="Current operating age"
+        annotation_text="Selected operating age"
     )
     trajectory_fig.update_layout(
-        title="Model B predicted fouling-resistance trajectory",
+        title="Model B fouling-resistance trajectory",
         xaxis_title="Operating time since cleaning (days)",
         yaxis_title="Fouling resistance (m² K/W)",
-        height=380
+        height=340
     )
     st.plotly_chart(trajectory_fig, use_container_width=True)
+
+    deposit_fig = go.Figure()
+    deposit_fig.add_trace(go.Scatter(
+        x=model_b["t"], y=model_b["delta"] * 1000.0,
+        mode="lines", name="Deposit thickness (mm)"
+    ))
+    deposit_fig.add_vline(
+        x=float(elapsed_days), line_dash="dash",
+        annotation_text="Selected operating age"
+    )
+    deposit_fig.update_layout(
+        title="Model B deposit-thickness trajectory",
+        xaxis_title="Operating time since cleaning (days)",
+        yaxis_title="Deposit thickness (mm)",
+        height=340
+    )
+    st.plotly_chart(deposit_fig, use_container_width=True)
 
     # Duty and pressure-drop constraint trajectories.
     constraint_fig = go.Figure()
@@ -1016,10 +1049,10 @@ try:
         config={"scrollZoom": True}
     )
     st.caption(
-        "The 3D shell, tube-bundle arrangement and baffles remain schematic. "
-        "The displayed deposit thickness and effective tube inside diameter "
-        "are calculated from the Model B geometry equation; the model does "
-        "not resolve a separate 3D deposit surface for all 888 tubes."
+        "The shell, tube arrangement and baffles are schematic. The Model B "
+        "fouling resistance and deposit thickness are calculated quantitatively "
+        "and displayed above and in the plot titles. The current 3D bundle is "
+        "not a resolved annular deposit surface for all 888 tubes."
     )
 
 except Exception as exc:
