@@ -25,6 +25,9 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 import plotly.graph_objects as go
+from dataclasses import dataclass
+from scipy.integrate import solve_ivp
+from scipy.optimize import minimize_scalar
 
 
 # ---------------------------- Page configuration ----------------------------
@@ -51,8 +54,261 @@ CP_CRUDE = 2300.0  # J kg-1 K-1, illustrative crude-oil value
 CP_SS4 = 2500.0   # J kg-1 K-1, illustrative SS4 value
 
 
+# ---------------------- Detailed E04 Model B fouling model -------------------
+# Parameters and correlations transcribed from the user's integrated Colab
+# notebook. The model uses crude on the tube side and SS4 on the shell side.
+
+R_GAS = 8.314
+DAY = 86400.0
+
+@dataclass(frozen=True)
+class Params:
+    Ds: float = 1.270
+    Do: float = 0.02540
+    Di: float = 0.01986
+    L: float = 6.09
+    Nt: int = 888
+    Np: int = 4
+    n_baffles: int = 9
+    rough: float = 0.046e-3
+    alpha: float = 280.7
+    gamma: float = 9.83e-7
+    Ef: float = 28380.0
+    t_clean: float = 9.0
+    c_clean: float = 27000.0
+    pitch_ratio: float = 1.25
+    kw: float = 45.0
+    kd: float = 0.5
+    Kr: float = 4.0
+    hs_mult: float = 1.0
+    mt: float = 45.0
+    ms: float = 22.5
+    Tti: float = 433.15
+    Tsi: float = 593.15
+    ce: float = 8.0
+
+
+def crude(T):
+    return (
+        -0.975 * T + 1156.3,
+        -1.21e-4 * T + 0.156,
+        3.192 * T + 1064.7,
+        9.69e-6 * np.exp(1815.7 / T)
+    )
+
+
+def ss4(T):
+    return (
+        -0.733 * T + 1125.7,
+        -1.31e-4 * T + 0.169,
+        3.284 * T + 1076.3,
+        7.95e-6 * np.exp(2190.8 / T)
+    )
+
+
+def model_b_geometry(p, Rf=0.0):
+    delta = 0.5 * p.Di * (
+        1.0 - np.exp(-p.kd * max(Rf, 0.0) / (0.5 * p.Do))
+    )
+    de = p.Di - 2.0 * delta
+    pt = p.pitch_ratio * p.Do
+    B = p.L / (p.n_baffles + 1)
+    return dict(
+        delta=delta,
+        de=de,
+        At=(p.Nt / p.Np) * np.pi / 4.0 * de**2,
+        Ao=np.pi * p.Do * p.L * p.Nt,
+        Ai=np.pi * de * p.L * p.Nt,
+        pt=pt,
+        B=B,
+        As=p.Ds * (pt - p.Do) * B / pt,
+        De=4.0 * (pt**2 - np.pi * p.Do**2 / 4.0) / (np.pi * p.Do),
+        Rw=p.Do * np.log(p.Do / p.Di) / (2.0 * p.kw)
+    )
+
+
+def hx_static(Rf, p, guess=(480.0, 480.0, 470.0),
+              tol=1e-9, itmax=200):
+    """Model B quasi-steady E04 thermal and hydraulic state at a given Rf."""
+    g = model_b_geometry(p, Rf)
+    Tto, Tso, Tw = guess
+
+    for _ in range(itmax):
+        Ttm = 0.5 * (p.Tti + Tto)
+        Tsm = 0.5 * (p.Tsi + Tso)
+
+        rt, lt, ct, mut = crude(Ttm)
+        rs, ls, cs, mus = ss4(Tsm)
+        muw = crude(Tw)[3]
+
+        u = p.mt / (rt * g["At"])
+        Re = rt * u * g["de"] / mut
+        Pr = ct * mut / lt
+
+        ht = (
+            0.027 * Re**0.8 * Pr**(1.0 / 3.0)
+            * (mut / muw)**0.14 * lt / g["de"]
+        )
+
+        Res = p.ms * g["De"] / (g["As"] * mus)
+        Prs = cs * mus / ls
+        hs = (
+            p.hs_mult * 0.36 * Res**0.55
+            * Prs**(1.0 / 3.0) * ls / g["De"]
+        )
+
+        U = 1.0 / (
+            1.0 / hs + Rf + g["Rw"]
+            + (p.Do / g["de"]) / ht
+        )
+
+        Ct = p.mt * ct
+        Cs = p.ms * cs
+        Cmin = min(Ct, Cs)
+        Cmax = max(Ct, Cs)
+        Cr = Cmin / Cmax
+        NTU = U * g["Ao"] / Cmin
+        s = np.sqrt(1.0 + Cr**2)
+        e = np.exp(-NTU * s)
+        eps = 2.0 / (
+            1.0 + Cr + s * (1.0 + e) / (1.0 - e)
+        )
+
+        Q = eps * Cmin * (p.Tsi - p.Tti)
+        Tto_n = p.Tti + Q / Ct
+        Tso_n = p.Tsi - Q / Cs
+        Tw_n = Ttm + Q / (ht * g["Ai"])
+
+        err = max(
+            abs(Tto_n - Tto),
+            abs(Tso_n - Tso),
+            abs(Tw_n - Tw)
+        )
+        Tto, Tso, Tw = Tto_n, Tso_n, Tw_n
+        if err < tol:
+            break
+    else:
+        raise RuntimeError("Model B hx_static did not converge.")
+
+    fD = (
+        -1.8 * np.log10(
+            (p.rough / g["de"] / 3.7)**1.11 + 6.9 / Re
+        )
+    )**-2
+    Cf = fD / 4.0
+    tau = Cf * rt * u**2 / 2.0
+    dP = (
+        4.0 * Cf * p.Np * p.L / g["de"] + p.Kr * p.Np
+    ) * rt * u**2 / 2.0
+
+    Tf = 0.5 * (Ttm + Tw)
+    dep = (
+        p.alpha * Re**-0.66 * Pr**-0.33
+        * np.exp(-p.Ef / (R_GAS * Tf))
+    )
+    rem = p.gamma * tau
+
+    return dict(
+        Rf=Rf, Tto=Tto, Tso=Tso, Tw=Tw, Tf=Tf, Q=Q, U=U,
+        dP=dP, dep=dep, rem=rem, drdt=dep-rem,
+        delta=g["delta"], de=g["de"], state=(Tto, Tso, Tw),
+        Re=Re, Pr=Pr, tau=tau
+    )
+
+
+def trajectory(p, t_end=365.0, dt=1.0, Rf0=0.0):
+    """Integrate Model B fouling resistance over operating days."""
+    state = {"guess": (480.0, 480.0, 470.0)}
+
+    def rhs(t, y):
+        result = hx_static(max(float(y[0]), 0.0), p, state["guess"])
+        state["guess"] = result["state"]
+        return [result["drdt"]]
+
+    t = np.arange(0.0, t_end + 1e-9, dt)
+    sol = solve_ivp(
+        rhs, [0.0, t_end], [Rf0], method="LSODA",
+        t_eval=t, rtol=1e-8, atol=1e-12
+    )
+    if not sol.success:
+        raise RuntimeError(f"Model B fouling integration failed: {sol.message}")
+
+    Rf = np.maximum(sol.y[0], 0.0)
+    rows = []
+    guess = (480.0, 480.0, 470.0)
+    for value in Rf:
+        result = hx_static(float(value), p, guess)
+        guess = result["state"]
+        rows.append(result)
+    return t, Rf, rows
+
+
+def model_b_cum_energy_loss(t, Q):
+    dQ = Q[0] - Q
+    return np.concatenate([
+        [0.0],
+        np.cumsum(
+            0.5 * (dQ[1:] + dQ[:-1]) * np.diff(t) * DAY
+        )
+    ])
+
+
+def model_b_J_avg(tc, t, cumulative_loss, Q0, p):
+    energy_loss_GJ = np.interp(tc, t, cumulative_loss) / 1e9
+    return (
+        p.c_clean
+        + p.ce * Q0 * p.t_clean * DAY / 1e9
+        + p.ce * energy_loss_GJ
+    ) / (tc + p.t_clean)
+
+
+def model_b_optimal_interval(t, Q, p):
+    cumulative_loss = model_b_cum_energy_loss(t, Q)
+    result = minimize_scalar(
+        lambda x: model_b_J_avg(x, t, cumulative_loss, Q[0], p),
+        bounds=(5.0, float(t[-1]) - 1.0),
+        method="bounded",
+        options={"xatol": 0.01}
+    )
+    if not result.success:
+        raise RuntimeError("Economic cleaning-interval optimization failed.")
+    return float(result.x), float(result.fun)
+
+
+@st.cache_data(show_spinner="Running the Model B fouling trajectory and cleaning calculations...")
+def run_model_b_cleaning(mt, ms, Tti, Tsi):
+    """Calculate economic optimum and constraint-limited interval for selected conditions."""
+    p = Params(mt=float(mt), ms=float(ms), Tti=float(Tti), Tsi=float(Tsi))
+    t, Rf, rows = trajectory(p, t_end=365.0, dt=1.0)
+    Q = np.array([r["Q"] for r in rows], dtype=float)
+    dP = np.array([r["dP"] for r in rows], dtype=float)
+    U = np.array([r["U"] for r in rows], dtype=float)
+    delta = np.array([r["delta"] for r in rows], dtype=float)
+    de = np.array([r["de"] for r in rows], dtype=float)
+
+    economic_days, economic_cost = model_b_optimal_interval(t, Q, p)
+
+    # Constraints used in the presentation's joint flow/cleaning grid:
+    # minimum heat duty = 5 MW; maximum tube-side pressure drop = 0.50 bar.
+    feasible = (Q >= 5.0e6) & (dP <= 0.50e5)
+    feasible_indices = np.where(feasible)[0]
+    limit_days = float(t[feasible_indices[-1]]) if len(feasible_indices) else 0.0
+
+    return {
+        "t": t, "Rf": Rf, "Q": Q, "dP": dP, "U": U,
+        "delta": delta, "de": de,
+        "economic_days": economic_days,
+        "economic_cost": economic_cost,
+        "limit_days": limit_days,
+        "limit_Q_MW": float(Q[feasible_indices[-1]] / 1e6) if len(feasible_indices) else None,
+        "limit_dP_bar": float(dP[feasible_indices[-1]] / 1e5) if len(feasible_indices) else None,
+        "p": p
+    }
+
+
+
 # ---------------------------- 3D visualization -------------------------------
-def build_3d_geometry(rf=0.0):
+def build_3d_geometry(rf=0.0, deposit_mm=0.0, effective_id_mm=None):
     """
     Build a schematic 3D view of the E04 shell-and-tube exchanger.
 
@@ -128,8 +384,8 @@ def build_3d_geometry(rf=0.0):
             y=tube_y_values,
             z=tube_z_values,
             mode="lines",
-            line=dict(color="#D97706", width=2),
-            name="Tube bundle",
+            line=dict(color=("#B91C1C" if deposit_mm > 0.05 else "#D97706"), width=(2 if deposit_mm <= 0 else 3)),
+            name=("Tube bundle with deposit" if deposit_mm > 0 else "Clean tube bundle"),
             hoverinfo="skip",
         )
     )
@@ -173,7 +429,9 @@ def build_3d_geometry(rf=0.0):
         )
 
     fig.update_layout(
-        title=f"Schematic E04 shell-and-tube geometry | Rf = {rf:.6f} m² K/W",
+        title=(f"E04 shell-and-tube geometry | Rf = {rf:.6g} m² K/W"
+               f"<br>Model B deposit = {deposit_mm:.4f} mm"
+               + (f" | effective tube ID = {effective_id_mm:.3f} mm" if effective_id_mm is not None else "")),
         height=620,
         margin=dict(l=0, r=0, t=55, b=0),
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
@@ -446,7 +704,13 @@ if mode == "Prediction mode":
         )
 
         st.subheader("3D Heat Exchanger Visualization")
-        fig_3d = build_3d_geometry(rf_input)
+        p_geometry = Params(mt=crude_flow, ms=ss4_flow,
+                            Tti=crude_in_c + 273.15, Tsi=ss4_in_c + 273.15)
+        geom_now = model_b_geometry(p_geometry, rf_input)
+        fig_3d = build_3d_geometry(
+            rf_input, deposit_mm=geom_now["delta"] * 1000.0,
+            effective_id_mm=geom_now["de"] * 1000.0
+        )
         st.plotly_chart(
             fig_3d,
             use_container_width=True,
@@ -600,104 +864,174 @@ st.caption(
 
 
 # ==========================================
-# CLEANING RECOMMENDATION MODULE
-# Uses the crude_flow input selected in the sidebar.
-# Only presentation-validated benchmark cases are reported.
+# MODEL B CLEANING RECOMMENDATION
 # ==========================================
 
 st.divider()
-st.header("Cleaning Recommendation")
-
+st.header("Flow-dependent Fouling and Cleaning Recommendation")
 st.write(
-    "The cleaning recommendation uses the crude flow rate selected under "
-    "'Operating conditions'. Choose the optimization basis that matches "
-    "the benchmark study you want to apply."
+    "The detailed Model B equations calculate the fouling trajectory at the "
+    "selected crude flow, SS4 flow and inlet temperatures. The app reports "
+    "both the economic optimum and the operating-limit interval."
 )
 
-optimization_basis = st.selectbox(
-    "Optimization basis",
+cleaning_basis = st.selectbox(
+    "Cleaning recommendation basis",
     [
-        "Economic optimum — baseline case",
-        "Minimum-duty constrained case",
-        "Joint flow-rate and cleaning optimization",
+        "Economic optimum (minimum average cost)",
+        "Operating limits (minimum duty and maximum pressure drop)"
     ],
 )
 
-# Benchmark results reported in the CEP presentation.
-# These are valid only at their stated operating conditions.
-benchmark_cases = {
-    "Economic optimum — baseline case": {
-        "flow": 45.0,
-        "interval": 78,
-        "description": "Economic optimum at the 45 kg/s baseline.",
-    },
-    "Minimum-duty constrained case": {
-        "flow": 45.0,
-        "interval": 53,
-        "description": "45 kg/s case subject to the minimum-duty constraint.",
-    },
-    "Joint flow-rate and cleaning optimization": {
-        "flow": 60.0,
-        "interval": 48,
-        "description": "Joint grid-search optimum at 60 kg/s.",
-    },
-}
+elapsed_days = st.number_input(
+    "Operating days since last cleaning",
+    min_value=0,
+    max_value=365,
+    value=0,
+    step=1,
+)
 
-selected_case = benchmark_cases[optimization_basis]
-reference_flow = selected_case["flow"]
-recommended_interval = selected_case["interval"]
-
-st.write(f"**Selected crude flow rate:** {crude_flow:.1f} kg/s")
-st.write(f"**Benchmark flow rate:** {reference_flow:.1f} kg/s")
-
-if abs(crude_flow - reference_flow) < 1e-6:
-    elapsed_days = st.number_input(
-        "Days since last cleaning",
-        min_value=0,
-        max_value=1000,
-        value=0,
-        step=1,
+try:
+    model_b = run_model_b_cleaning(
+        crude_flow, ss4_flow, crude_in_c + 273.15, ss4_in_c + 273.15
     )
-
-    remaining_days = recommended_interval - elapsed_days
-
-    col1, col2 = st.columns(2)
-    with col1:
-        st.metric(
-            "Benchmark cleaning interval",
-            f"{recommended_interval} days",
-        )
-    with col2:
-        st.metric(
-            "Days remaining in interval",
-            f"{max(0, remaining_days)} days",
+    if cleaning_basis.startswith("Economic"):
+        recommended_days = int(round(model_b["economic_days"]))
+        basis_text = "Economic optimum from the Model B energy-loss and cleaning-cost objective."
+    else:
+        recommended_days = int(np.floor(model_b["limit_days"]))
+        basis_text = (
+            "Last operating day satisfying Q ≥ 5 MW and tube-side ΔP ≤ 0.50 bar."
         )
 
-    if remaining_days > 0:
-        st.success(
-            f"Under this benchmark case, the cleaning interval is reached "
-            f"in approximately {remaining_days} more operating days."
+    remaining_days = max(0, recommended_days - int(elapsed_days))
+    current_rf = float(np.interp(elapsed_days, model_b["t"], model_b["Rf"]))
+    current_state = hx_static(current_rf, model_b["p"])
+    current_geometry = model_b_geometry(model_b["p"], current_rf)
+
+    st.write(
+        f"**Selected crude flow:** {crude_flow:.2f} kg/s  |  "
+        f"**Selected SS4 flow:** {ss4_flow:.2f} kg/s"
+    )
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Economic optimum", f'{model_b["economic_days"]:.1f} days')
+    c2.metric(
+        "Operating-limit interval",
+        f'{model_b["limit_days"]:.0f} days' if model_b["limit_days"] > 0 else "No feasible day"
+    )
+    c3.metric("Recommended days remaining", f"{remaining_days} days")
+
+    if model_b["limit_days"] <= 0:
+        st.error(
+            "The selected operating conditions do not satisfy both operating "
+            "constraints even at the clean starting condition. Check the flow "
+            "rates and inlet temperatures."
+        )
+    elif elapsed_days >= recommended_days:
+        st.warning(
+            "The selected cleaning interval has been reached. Cleaning is due "
+            "according to the selected Model B recommendation basis."
         )
     else:
-        st.warning(
-            "The benchmark cleaning interval has been reached. "
-            "Cleaning is due according to this selected case."
+        st.success(
+            f"At the selected operating conditions, cleaning is recommended "
+            f"after approximately {remaining_days} more operating days."
         )
 
-    st.caption(selected_case["description"])
-else:
-    st.warning(
-        f"No validated cleaning interval is available in the presentation "
-        f"for {crude_flow:.1f} kg/s using the selected optimization basis. "
-        f"This benchmark applies at {reference_flow:.1f} kg/s. "
-        "The app will not interpolate or invent a cleaning interval."
+    st.caption(basis_text)
+
+    # Current fouling state and thermal/hydraulic performance.
+    st.subheader("Current Model B fouling state")
+    a, b, c, d = st.columns(4)
+    a.metric("Estimated model Rf", f"{current_rf:.6g} m² K/W")
+    b.metric("Deposit thickness", f'{current_geometry["delta"]*1000:.4f} mm')
+    c.metric("Effective tube ID", f'{current_geometry["de"]*1000:.3f} mm')
+    d.metric("Current heat duty", f'{current_state["Q"]/1e6:.3f} MW')
+
+    a, b = st.columns(2)
+    a.metric("Overall heat-transfer coefficient", f'{current_state["U"]:.1f} W/m² K')
+    b.metric("Tube-side pressure drop", f'{current_state["dP"]/1e5:.3f} bar')
+
+    # Fouling trajectory chart.
+    trajectory_fig = go.Figure()
+    trajectory_fig.add_trace(go.Scatter(
+        x=model_b["t"], y=model_b["Rf"],
+        mode="lines", name="Fouling resistance"
+    ))
+    trajectory_fig.add_vline(
+        x=float(elapsed_days), line_dash="dash",
+        annotation_text="Current operating age"
+    )
+    trajectory_fig.update_layout(
+        title="Model B predicted fouling-resistance trajectory",
+        xaxis_title="Operating time since cleaning (days)",
+        yaxis_title="Fouling resistance (m² K/W)",
+        height=380
+    )
+    st.plotly_chart(trajectory_fig, use_container_width=True)
+
+    # Duty and pressure-drop constraint trajectories.
+    constraint_fig = go.Figure()
+    constraint_fig.add_trace(go.Scatter(
+        x=model_b["t"], y=model_b["Q"]/1e6,
+        mode="lines", name="Heat duty (MW)"
+    ))
+    constraint_fig.add_hline(
+        y=5.0, line_dash="dash", annotation_text="Minimum duty = 5 MW"
+    )
+    constraint_fig.update_layout(
+        title="Heat duty against operating constraint",
+        xaxis_title="Operating time (days)",
+        yaxis_title="Heat duty (MW)",
+        height=330
+    )
+    st.plotly_chart(constraint_fig, use_container_width=True)
+
+    pressure_fig = go.Figure()
+    pressure_fig.add_trace(go.Scatter(
+        x=model_b["t"], y=model_b["dP"]/1e5,
+        mode="lines", name="Tube-side pressure drop"
+    ))
+    pressure_fig.add_hline(
+        y=0.50, line_dash="dash",
+        annotation_text="Maximum pressure drop = 0.50 bar"
+    )
+    pressure_fig.update_layout(
+        title="Tube-side pressure drop against operating constraint",
+        xaxis_title="Operating time (days)",
+        yaxis_title="Pressure drop (bar)",
+        height=330
+    )
+    st.plotly_chart(pressure_fig, use_container_width=True)
+
+    st.subheader("3D exchanger geometry at the selected operating age")
+    fig_current_3d = build_3d_geometry(
+        current_rf,
+        deposit_mm=current_geometry["delta"] * 1000.0,
+        effective_id_mm=current_geometry["de"] * 1000.0
+    )
+    st.plotly_chart(
+        fig_current_3d,
+        use_container_width=True,
+        config={"scrollZoom": True}
+    )
+    st.caption(
+        "The 3D shell, tube-bundle arrangement and baffles remain schematic. "
+        "The displayed deposit thickness and effective tube inside diameter "
+        "are calculated from the Model B geometry equation; the model does "
+        "not resolve a separate 3D deposit surface for all 888 tubes."
     )
 
+except Exception as exc:
+    st.error(f"Model B cleaning calculation could not be completed: {exc}")
+    with st.expander("Technical details"):
+        st.code(traceback.format_exc())
+
+st.divider()
 st.caption(
-    "Important limitation: this module matches the selected flow rate to "
-    "the presentation's reported benchmark results. It does not yet "
-    "recalculate the fouling trajectory or optimize a new cleaning interval "
-    "for arbitrary flow rates. The current app does not contain the detailed "
-    "Model B hx_static() and trajectory() functions required for that "
-    "calculation. Cleaning is assumed to restore the exchanger to its clean state."
+    "Model basis: Model B equations from the supplied Colab notebook. "
+    "The economic interval minimizes the notebook's average-cost objective. "
+    "The operating-limit interval is determined from the presentation's "
+    "5 MW minimum-duty and 0.50 bar maximum tube-side pressure-drop limits. "
+    "This remains a simulation-based prototype, not a live plant prediction."
 )
