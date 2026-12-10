@@ -4,3 +4,4 @@ pandas
 xgboost
 scikit-learn
 plotly
+scipy
