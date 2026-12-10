@@ -601,74 +601,103 @@ st.caption(
 
 # ==========================================
 # CLEANING RECOMMENDATION MODULE
-# Based on CEP presentation optimization results
+# Uses the crude_flow input selected in the sidebar.
+# Only presentation-validated benchmark cases are reported.
 # ==========================================
 
 st.divider()
 st.header("Cleaning Recommendation")
 
 st.write(
-    "Estimate when E04 should be cleaned using "
-    "the operating intervals obtained from the economic "
-    "and constrained optimization studies."
+    "The cleaning recommendation uses the crude flow rate selected under "
+    "'Operating conditions'. Choose the optimization basis that matches "
+    "the benchmark study you want to apply."
 )
 
-cleaning_case = st.selectbox(
-    "Select operating case",
+optimization_basis = st.selectbox(
+    "Optimization basis",
     [
-        "Economic optimum — baseline conditions (78 days)",
-        "45 kg/s — minimum duty constraint (53 days)",
-        "Joint optimum — 60 kg/s (48 days)"
-    ]
+        "Economic optimum — baseline case",
+        "Minimum-duty constrained case",
+        "Joint flow-rate and cleaning optimization",
+    ],
 )
 
-cleaning_intervals = {
-    "Economic optimum — baseline conditions (78 days)": 78,
-    "45 kg/s — minimum duty constraint (53 days)": 53,
-    "Joint optimum — 60 kg/s (48 days)": 48
+# Benchmark results reported in the CEP presentation.
+# These are valid only at their stated operating conditions.
+benchmark_cases = {
+    "Economic optimum — baseline case": {
+        "flow": 45.0,
+        "interval": 78,
+        "description": "Economic optimum at the 45 kg/s baseline.",
+    },
+    "Minimum-duty constrained case": {
+        "flow": 45.0,
+        "interval": 53,
+        "description": "45 kg/s case subject to the minimum-duty constraint.",
+    },
+    "Joint flow-rate and cleaning optimization": {
+        "flow": 60.0,
+        "interval": 48,
+        "description": "Joint grid-search optimum at 60 kg/s.",
+    },
 }
 
-recommended_interval = cleaning_intervals[cleaning_case]
+selected_case = benchmark_cases[optimization_basis]
+reference_flow = selected_case["flow"]
+recommended_interval = selected_case["interval"]
 
-elapsed_days = st.number_input(
-    "Days since last cleaning",
-    min_value=0,
-    max_value=1000,
-    value=0,
-    step=1
-)
+st.write(f"**Selected crude flow rate:** {crude_flow:.1f} kg/s")
+st.write(f"**Benchmark flow rate:** {reference_flow:.1f} kg/s")
 
-remaining_days = recommended_interval - elapsed_days
-
-col1, col2 = st.columns(2)
-
-with col1:
-    st.metric(
-        "Recommended operating interval",
-        f"{recommended_interval} days"
+if abs(crude_flow - reference_flow) < 1e-6:
+    elapsed_days = st.number_input(
+        "Days since last cleaning",
+        min_value=0,
+        max_value=1000,
+        value=0,
+        step=1,
     )
 
-with col2:
-    st.metric(
-        "Estimated days remaining",
-        f"{max(0, remaining_days)} days"
-    )
+    remaining_days = recommended_interval - elapsed_days
 
-if remaining_days > 0:
-    st.success(
-        f"Cleaning is recommended after approximately "
-        f"{remaining_days} more operating days."
-    )
+    col1, col2 = st.columns(2)
+    with col1:
+        st.metric(
+            "Benchmark cleaning interval",
+            f"{recommended_interval} days",
+        )
+    with col2:
+        st.metric(
+            "Days remaining in interval",
+            f"{max(0, remaining_days)} days",
+        )
+
+    if remaining_days > 0:
+        st.success(
+            f"Under this benchmark case, the cleaning interval is reached "
+            f"in approximately {remaining_days} more operating days."
+        )
+    else:
+        st.warning(
+            "The benchmark cleaning interval has been reached. "
+            "Cleaning is due according to this selected case."
+        )
+
+    st.caption(selected_case["description"])
 else:
     st.warning(
-        "The recommended cleaning interval has been reached. "
-        "Cleaning is due according to the selected optimization case."
+        f"No validated cleaning interval is available in the presentation "
+        f"for {crude_flow:.1f} kg/s using the selected optimization basis. "
+        f"This benchmark applies at {reference_flow:.1f} kg/s. "
+        "The app will not interpolate or invent a cleaning interval."
     )
 
 st.caption(
-    "Based on the CEP simulation and optimization results. "
-    "Assumes the selected operating case remains applicable "
-    "and cleaning fully restores the exchanger to its clean state. "
-    "This is an interval-based recommendation, not a live "
-    "remaining-life prediction from the soft sensor."
+    "Important limitation: this module matches the selected flow rate to "
+    "the presentation's reported benchmark results. It does not yet "
+    "recalculate the fouling trajectory or optimize a new cleaning interval "
+    "for arbitrary flow rates. The current app does not contain the detailed "
+    "Model B hx_static() and trajectory() functions required for that "
+    "calculation. Cleaning is assumed to restore the exchanger to its clean state."
 )
