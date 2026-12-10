@@ -596,3 +596,79 @@ st.caption(
     "detailed Model B correlations and original research-paper property "
     "relations should be restored before reporting engineering predictions."
 )
+
+
+
+# ==========================================
+# CLEANING RECOMMENDATION MODULE
+# Based on CEP presentation optimization results
+# ==========================================
+
+st.divider()
+st.header("Cleaning Recommendation")
+
+st.write(
+    "Estimate when E04 should be cleaned using "
+    "the operating intervals obtained from the economic "
+    "and constrained optimization studies."
+)
+
+cleaning_case = st.selectbox(
+    "Select operating case",
+    [
+        "Economic optimum — baseline conditions (78 days)",
+        "45 kg/s — minimum duty constraint (53 days)",
+        "Joint optimum — 60 kg/s (48 days)"
+    ]
+)
+
+cleaning_intervals = {
+    "Economic optimum — baseline conditions (78 days)": 78,
+    "45 kg/s — minimum duty constraint (53 days)": 53,
+    "Joint optimum — 60 kg/s (48 days)": 48
+}
+
+recommended_interval = cleaning_intervals[cleaning_case]
+
+elapsed_days = st.number_input(
+    "Days since last cleaning",
+    min_value=0,
+    max_value=1000,
+    value=0,
+    step=1
+)
+
+remaining_days = recommended_interval - elapsed_days
+
+col1, col2 = st.columns(2)
+
+with col1:
+    st.metric(
+        "Recommended operating interval",
+        f"{recommended_interval} days"
+    )
+
+with col2:
+    st.metric(
+        "Estimated days remaining",
+        f"{max(0, remaining_days)} days"
+    )
+
+if remaining_days > 0:
+    st.success(
+        f"Cleaning is recommended after approximately "
+        f"{remaining_days} more operating days."
+    )
+else:
+    st.warning(
+        "The recommended cleaning interval has been reached. "
+        "Cleaning is due according to the selected optimization case."
+    )
+
+st.caption(
+    "Based on the CEP simulation and optimization results. "
+    "Assumes the selected operating case remains applicable "
+    "and cleaning fully restores the exchanger to its clean state. "
+    "This is an interval-based recommendation, not a live "
+    "remaining-life prediction from the soft sensor."
+)
