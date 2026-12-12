@@ -1,7 +1,7 @@
-streamlit
-numpy
-pandas
 xgboost
 scikit-learn
-plotly
-scipy
+streamlit>=1.32
+numpy>=1.26
+pandas>=2.0
+scipy>=1.11
+plotly>=5.18
