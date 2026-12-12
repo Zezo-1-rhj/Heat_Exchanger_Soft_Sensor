@@ -12,7 +12,7 @@ from scipy.optimize import minimize_scalar, brentq
 # E04 Model-B-type digital twin — based on the corrected CEP Appendix C model
 # =============================================================================
 st.set_page_config(
-    page_title="E04 Heat Exchanger Digital Twin",
+    page_title="E04 Heat Exchanger Model",
     page_icon="♨️",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -507,14 +507,34 @@ with tab_sensor:
         q_meas = 0.5*(q_hot+q_cold)
         mismatch = abs(q_hot-q_cold)/max(abs(q_meas), 1.0)*100.0
 
-        def objective(rf):
-            return (hx_static(float(rf), p)["Q"]-q_meas)**2
+        # Robust inversion: duty decreases monotonically with tube-side Rf
+        # over the supported search interval. Handle boundary cases explicitly.
+        rf_min, rf_max = 0.0, 0.02
+        baseline = hx_static(rf_min, p)
+        max_fouled = hx_static(rf_max, p)
+        q_clean = baseline["Q"]
+        q_at_max_rf = max_fouled["Q"]
 
-        opt_rf = minimize_scalar(objective, bounds=(0.0, 0.02),
-                                 method="bounded")
-        rf_est = float(opt_rf.x)
+        if q_meas >= q_clean:
+            rf_est = 0.0
+            estimate_status = (
+                "Measured duty is at or above the clean-model duty. "
+                "The estimate is therefore at the clean boundary (Rf = 0)."
+            )
+        elif q_meas <= q_at_max_rf:
+            rf_est = rf_max
+            estimate_status = (
+                "Measured duty is below the model's supported duty range. "
+                "The estimate has reached the upper Rf bound (0.020 m²K/W)."
+            )
+        else:
+            rf_est = float(brentq(
+                lambda rf: hx_static(float(rf), p)["Q"] - q_meas,
+                rf_min, rf_max, xtol=1e-9
+            ))
+            estimate_status = "A bounded duty inversion was successful."
+
         estimated = hx_static(rf_est, p)
-        baseline = hx_static(0.0, p)
 
         x1, x2, x3 = st.columns(3)
         x1.metric("Estimated Rf", f"{rf_est:.6f} m²K/W")
@@ -523,6 +543,12 @@ with tab_sensor:
         st.write(f"Crude-side duty from readings: **{q_hot/1e6:.3f} MW**")
         st.write(f"SS4-side duty from readings: **{q_cold/1e6:.3f} MW**")
         st.write(f"Energy-balance mismatch: **{mismatch:.2f}%**")
+        st.caption(estimate_status)
+        st.write(
+            f"Model duty range for this operating point: "
+            f"**{q_at_max_rf/1e6:.3f} to {q_clean/1e6:.3f} MW** "
+            f"(Rf = 0.020 to 0 m²K/W)."
+        )
         if mismatch > 5:
             st.warning("Energy-balance mismatch exceeds 5%; check measurements and steady-state conditions.")
         if q_meas <= 0:
