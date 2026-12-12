@@ -1,359 +1,180 @@
-"""
-E04 Heat Exchanger Digital Twin — Prediction, Soft Sensor and 3D Model
-The calculation core is retained from the previous app. The interface is separated
-into three dashboards. The XGBoost clean baseline is trained on synthetic model
-outputs, not live plant data.
-"""
-import math
-import traceback
+import streamlit as st
 import numpy as np
 import pandas as pd
-import streamlit as st
 import plotly.graph_objects as go
+from dataclasses import dataclass
+from scipy.integrate import solve_ivp
+from scipy.optimize import minimize_scalar, brentq
 
-st.set_page_config(
-    page_title="E04 Heat Exchanger Digital Twin",
-    page_icon="♨️",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
+RG=8.314
+DAY=86400.0
 
-# --------------------------- Nominal project data ----------------------------
-DO_M = 0.02540
-L_M = 6.09
-NT = 888
-DS_M = 1.270
-U_CLEAN_NOMINAL = 297.4
-AREA_OUT = math.pi * DO_M * L_M * NT
-CP_CRUDE = 2300.0
-CP_SS4 = 2500.0
+@dataclass(frozen=True)
+class P:
+    Ds:float=1.270; Do:float=.02540; Di:float=.01986; L:float=6.09
+    Nt:int=888; Np:int=4; nb:int=9; rough:float=.046e-3
+    alpha:float=280.7; gamma:float=9.83e-7; Ef:float=28380.
+    tclean:float=9.; cclean:float=27000.
+    pitch:float=1.25; kw:float=45.; kd:float=.5; Kr:float=4.
+    mt:float=45.; ms:float=22.5; Tti:float=433.15; Tsi:float=593.15
+    ce:float=8.
 
-# ------------------------------ 3D geometry ----------------------------------
-def build_3d_geometry(rf=0.0):
-    """Schematic exchanger geometry; not a fabrication drawing or fouling mesh."""
-    shell_radius = DS_M / 2.0
-    pitch = 1.25 * DO_M
-    fig = go.Figure()
+def crude(T):
+    return (-.975*T+1156.3,-1.21e-4*T+.156,3.192*T+1064.7,9.69e-6*np.exp(1815.7/T))
+def ss4(T):
+    return (-.733*T+1125.7,-1.31e-4*T+.169,3.284*T+1076.3,7.95e-6*np.exp(2190.8/T))
 
-    theta = np.linspace(0.0, 2.0 * np.pi, 48)
-    x_shell = np.linspace(0.0, L_M, 30)
-    theta_grid, x_grid = np.meshgrid(theta, x_shell)
-    fig.add_trace(go.Surface(
-        x=x_grid, y=shell_radius*np.cos(theta_grid),
-        z=shell_radius*np.sin(theta_grid), opacity=0.12,
-        showscale=False, colorscale=[[0, "#8FA3B8"], [1, "#8FA3B8"]],
-        name="Shell", hoverinfo="skip",
-    ))
+def geom(p,rf):
+    delta=.5*p.Di*(1-np.exp(-p.kd*rf/(.5*p.Do)))
+    de=p.Di-2*delta
+    if de<=0: raise ValueError("Effective tube diameter became non-positive.")
+    pt=p.pitch*p.Do; B=p.L/(p.nb+1)
+    return dict(delta=delta,de=de,At=(p.Nt/p.Np)*np.pi/4*de**2,
+      Ao=np.pi*p.Do*p.L*p.Nt,Ai=np.pi*de*p.L*p.Nt,pt=pt,B=B,
+      As=p.Ds*(pt-p.Do)*B/pt,De=4*(pt**2-np.pi*p.Do**2/4)/(np.pi*p.Do),
+      Rw=p.Do*np.log(p.Do/p.Di)/(2*p.kw))
 
-    bundle_limit = 0.82 * shell_radius
-    tube_y, tube_z = [], []
-    row_spacing = pitch * math.sqrt(3.0) / 2.0
-    max_rows = int(bundle_limit / row_spacing) + 2
-    for row in range(-max_rows, max_rows + 1):
-        z = row * row_spacing
-        offset = 0.5 * pitch if row % 2 else 0.0
-        max_cols = int(bundle_limit / pitch) + 2
-        for col in range(-max_cols, max_cols + 1):
-            y = col * pitch + offset
-            if y*y + z*z <= bundle_limit*bundle_limit:
-                tube_y.append(y)
-                tube_z.append(z)
-    tube_y, tube_z = tube_y[:NT], tube_z[:NT]
+def hx(rf,p,guess=(480.,480.,470.)):
+    g=geom(p,rf); Tto,Tso,Tw=guess
+    for _ in range(300):
+        Ttm=.5*(p.Tti+Tto); Tsm=.5*(p.Tsi+Tso)
+        rt,lt,ct,mut=crude(Ttm); rs,ls,cs,mus=ss4(Tsm); muw=crude(Tw)[3]
+        u=p.mt/(rt*g["At"]); Re=rt*u*g["de"]/mut; Pr=ct*mut/lt
+        ht=.027*Re**.8*Pr**(1/3)*(mut/muw)**.14*lt/g["de"]
+        Res=p.ms*g["De"]/(g["As"]*mus); Prs=cs*mus/ls
+        hs=.36*Res**.55*Prs**(1/3)*ls/g["De"]
+        U=1/(1/hs+rf+g["Rw"]+(p.Do/g["de"])/ht)
+        Ct=p.mt*ct; Cs=p.ms*cs; Cmin=min(Ct,Cs); Cr=Cmin/max(Ct,Cs)
+        NTU=U*g["Ao"]/Cmin; s=np.sqrt(1+Cr**2); e=np.exp(-NTU*s)
+        eps=2/(1+Cr+s*(1+e)/(1-e)); Q=eps*Cmin*(p.Tsi-p.Tti)
+        tn=p.Tti+Q/Ct; sn=p.Tsi-Q/Cs; wn=Ttm+Q/(ht*g["Ai"])
+        err=max(abs(tn-Tto),abs(sn-Tso),abs(wn-Tw))
+        Tto,Tso,Tw=tn,sn,wn
+        if err<1e-9: break
+    else: raise RuntimeError("hx_static iteration did not converge")
+    fD=(-1.8*np.log10((p.rough/g["de"]/3.7)**1.11+6.9/Re))**-2
+    Cf=fD/4; tau=Cf*rt*u*u/2
+    dP=(4*Cf*p.Np*p.L/g["de"]+p.Kr*p.Np)*rt*u*u/2
+    Tf=.5*(Ttm+Tw)
+    dep=p.alpha*Re**-.66*Pr**(-.33)*np.exp(-p.Ef/(RG*Tf)); rem=p.gamma*tau
+    return dict(Rf=rf,Tto=Tto,Tso=Tso,Tw=Tw,Tf=Tf,Q=Q,U=U,ht=ht,hs=hs,
+      eps=eps,NTU=NTU,Re=Re,Pr=Pr,u=u,tau=tau,dP=dP,dep=dep,rem=rem,
+      drdt=dep-rem,delta=g["delta"],de=g["de"],Ao=g["Ao"],rho_t=rt,rho_s=rs,
+      cp_t=ct,cp_s=cs,state=(Tto,Tso,Tw))
 
-    xs, ys, zs = [], [], []
-    for y, z in zip(tube_y, tube_z):
-        xs.extend([0.0, L_M, None])
-        ys.extend([y, y, None])
-        zs.extend([z, z, None])
-    fig.add_trace(go.Scatter3d(
-        x=xs, y=ys, z=zs, mode="lines",
-        line=dict(color="#D97706", width=2),
-        name="Schematic tube bundle", hoverinfo="skip",
-    ))
+def runtraj(p,horizon,dt):
+    t=np.arange(0,horizon+1e-9,dt)
+    if t[-1]<horizon:t=np.r_[t,horizon]
+    sol=solve_ivp(lambda _,y:[hx(max(y[0],0),p)["drdt"]],(0,horizon),[0.],
+      method="LSODA",t_eval=t,rtol=1e-8,atol=1e-12)
+    if not sol.success:raise RuntimeError(sol.message)
+    rf=np.maximum(sol.y[0],0); rows=[]; guess=(480.,480.,470.)
+    for x in rf:
+        r=hx(float(x),p,guess);guess=r["state"];rows.append(r)
+    return t,rf,rows
 
-    baffle_count = 9
-    baffle_x = np.linspace(L_M/(baffle_count+1),
-                           L_M*baffle_count/(baffle_count+1), baffle_count)
-    angle = np.linspace(0.0, 2.0*np.pi, 48)
-    radial = np.linspace(0.0, shell_radius*0.96, 18)
-    ag, rg = np.meshgrid(angle, radial)
-    yb, zb = rg*np.cos(ag), rg*np.sin(ag)
-    for i, xpos in enumerate(baffle_x):
-        side = 1 if i % 2 == 0 else -1
-        mask = (np.abs(zb) > shell_radius*0.28) | (side*yb < -shell_radius*0.15)
-        fig.add_trace(go.Surface(
-            x=np.full_like(yb, xpos), y=yb, z=np.where(mask, zb, np.nan),
-            opacity=0.20, showscale=False,
-            colorscale=[[0, "#64748B"], [1, "#64748B"]],
-            name="Schematic baffles" if i == 0 else None,
-            showlegend=(i == 0), hoverinfo="skip",
-        ))
-    fig.update_layout(
-        title=f"Schematic E04 exchanger | reference Rf = {rf:.6f} m² K/W",
-        height=650, margin=dict(l=0, r=0, t=55, b=0),
-        legend=dict(orientation="h", y=1.02, x=0),
-        scene=dict(
-            xaxis_title="Exchanger length (m)",
-            yaxis_title="Shell width (m)", zaxis_title="Shell height (m)",
-            aspectmode="data", camera=dict(eye=dict(x=1.7, y=1.5, z=1.2)),
-        ),
-    )
-    return fig
+def cumloss(t,q):
+    dq=q[0]-q
+    return np.r_[0.,np.cumsum(.5*(dq[1:]+dq[:-1])*np.diff(t)*DAY)]
+def javg(tc,t,cum,q0,p):
+    E=np.interp(tc,t,cum)/1e9
+    return (p.cclean+p.ce*q0*p.tclean*DAY/1e9+p.ce*E)/(tc+p.tclean)
+def optclean(t,q,p):
+    cum=cumloss(t,q)
+    z=minimize_scalar(lambda x:javg(x,t,cum,q[0],p),bounds=(5.,t[-1]-1.),method="bounded",options={"xatol":.01})
+    return float(z.x),float(z.fun)
+def estimate_rf(q,p):
+    fn=lambda x:hx(x,p)["Q"]-q
+    if fn(0)*fn(.02)>0:raise ValueError("Measured duty is outside the 0–0.02 m²K/W model inversion range.")
+    return brentq(fn,0,.02)
 
-# --------------------------- Calculation functions --------------------------
-def countercurrent_effectiveness(ntu, cr):
-    ntu = max(float(ntu), 0.0)
-    cr = min(max(float(cr), 0.0), 1.0)
-    if ntu == 0:
-        return 0.0
-    if abs(1.0-cr) < 1e-8:
-        return ntu/(1.0+ntu)
-    e = math.exp(-ntu*(1.0-cr))
-    return (1.0-e)/(1.0-cr*e)
+st.set_page_config(page_title="E04 Digital Twin",layout="wide")
+st.title("E04 Shell-and-Tube Heat Exchanger — Digital Twin")
+st.caption("Original CEP Model-B-type P–NTU model with tube-side Ebert–Panchal fouling.")
+with st.sidebar:
+    st.header("Operating inputs")
+    mt=st.number_input("Crude flow through E04 (kg/s)",1.,150.,45.,.5)
+    ms=st.number_input("SS4 flow (kg/s)",1.,150.,22.5,.5)
+    Tti=st.number_input("Crude inlet temperature (K)",300.,600.,433.15,1.)
+    Tsi=st.number_input("SS4 inlet temperature (K)",350.,700.,593.15,1.)
+    horizon=st.number_input("Simulation period (days)",30,1000,365,5)
+    dt=st.select_slider("Integration output step (days)",[.25,.5,1.,2.],value=.5)
+    st.subheader("Economic inputs")
+    ce=st.number_input("Heat value (USD/GJ)",.1,100.,8.,.5)
+    cclean=st.number_input("Cleaning cost (USD)",0.,200000.,27000.,1000.)
+    tclean=st.number_input("Cleaning downtime (days)",0.,60.,9.,1.)
+p=P(mt=mt,ms=ms,Tti=Tti,Tsi=Tsi,ce=ce,cclean=cclean,tclean=tclean)
+try:
+    clean=hx(0.,p); t,rf,rows=runtraj(p,float(horizon),float(dt))
+    q=np.array([x["Q"] for x in rows]); u=np.array([x["U"] for x in rows]); dp=np.array([x["dP"] for x in rows])
+    tc,j=optclean(t,q,p)
+except Exception as e:
+    st.error(f"Calculation failed: {e}");st.stop()
 
-def simulate_exchanger(crude_flow, ss4_flow, crude_in_c, ss4_in_c, fouling_resistance):
-    vals = [crude_flow, ss4_flow, crude_in_c, ss4_in_c, fouling_resistance]
-    if not all(np.isfinite(v) for v in vals):
-        raise ValueError("All inputs must be finite numbers.")
-    if crude_flow <= 0 or ss4_flow <= 0:
-        raise ValueError("Both mass flow rates must be greater than zero.")
-    if crude_in_c <= ss4_in_c:
-        raise ValueError("The internal hot-stream inlet temperature must exceed the cold-stream inlet temperature.")
-    if fouling_resistance < 0:
-        raise ValueError("Fouling resistance cannot be negative.")
-    c_hot, c_cold = crude_flow*CP_CRUDE, ss4_flow*CP_SS4
-    c_min, c_max = min(c_hot, c_cold), max(c_hot, c_cold)
-    cr = c_min/c_max
-    u_dirty = 1.0/(1.0/U_CLEAN_NOMINAL + fouling_resistance)
-    ua = u_dirty*AREA_OUT
-    ntu = ua/c_min
-    eps = countercurrent_effectiveness(ntu, cr)
-    qmax = c_min*(crude_in_c-ss4_in_c)
-    duty = eps*qmax
-    return {
-        "crude_out_c": crude_in_c-duty/c_hot,
-        "ss4_out_c": ss4_in_c+duty/c_cold,
-        "duty_mw": duty/1e6,
-        "u_w_m2k": u_dirty,
-        "u_clean_w_m2k": U_CLEAN_NOMINAL,
-        "area_m2": AREA_OUT,
-        "ntu": ntu,
-        "effectiveness": eps,
-    }
-
-def lmtd_countercurrent(hot_in, hot_out, cold_in, cold_out):
-    dt1, dt2 = hot_in-cold_out, hot_out-cold_in
-    if dt1 <= 0 or dt2 <= 0:
-        return None
-    if abs(dt1-dt2) < 1e-10:
-        return 0.5*(dt1+dt2)
-    return (dt1-dt2)/math.log(dt1/dt2)
-
-def estimate_fouling_from_measurements(
-    crude_flow, ss4_flow, crude_in_c, ss4_in_c, crude_out_c, ss4_out_c,
-    clean_crude_out_c, clean_ss4_out_c,
-):
-    q_hot = crude_flow*CP_CRUDE*(crude_in_c-crude_out_c)
-    q_cold = ss4_flow*CP_SS4*(ss4_out_c-ss4_in_c)
-    q_mean = 0.5*(q_hot+q_cold)
-    mismatch = abs(q_hot-q_cold)/max(abs(q_mean), 1.0)*100.0
-    lmtd_dirty = lmtd_countercurrent(crude_in_c, crude_out_c, ss4_in_c, ss4_out_c)
-    lmtd_clean = lmtd_countercurrent(crude_in_c, clean_crude_out_c, ss4_in_c, clean_ss4_out_c)
-    if lmtd_dirty is None or lmtd_clean is None:
-        raise ValueError("Outlet temperatures give invalid counter-current terminal temperature differences.")
-    u_dirty = q_mean/(AREA_OUT*lmtd_dirty)
-    qch = crude_flow*CP_CRUDE*(crude_in_c-clean_crude_out_c)
-    qcc = ss4_flow*CP_SS4*(clean_ss4_out_c-ss4_in_c)
-    u_clean = (0.5*(qch+qcc))/(AREA_OUT*lmtd_clean)
-    if u_dirty <= 0 or u_clean <= 0:
-        raise ValueError("Calculated overall heat-transfer coefficient is non-positive.")
-    return {
-        "q_hot_mw": q_hot/1e6, "q_cold_mw": q_cold/1e6,
-        "q_mean_mw": q_mean/1e6, "balance_error_pct": mismatch,
-        "lmtd_dirty_k": lmtd_dirty, "lmtd_clean_k": lmtd_clean,
-        "u_dirty": u_dirty, "u_clean": u_clean,
-        "rf_est": 1.0/u_dirty-1.0/u_clean,
-    }
-
-@st.cache_resource(show_spinner="Training clean-baseline models on synthetic cases...")
-def train_clean_baseline_models():
-    from xgboost import XGBRegressor
-    rows = []
-    for mf_crude in np.linspace(40.5, 49.5, 5):
-        for mf_ss4 in np.linspace(20.25, 24.75, 5):
-            for t_crude in np.linspace(150.0, 170.0, 5):
-                for t_ss4 in np.linspace(310.0, 330.0, 5):
-                    sim = simulate_exchanger(mf_ss4, mf_crude, t_ss4, t_crude, 0.0)
-                    rows.append([mf_crude, mf_ss4, t_crude, t_ss4,
-                                 sim["ss4_out_c"], sim["crude_out_c"]])
-    data = np.asarray(rows, dtype=float)
-    x = data[:, :4]
-    common = dict(n_estimators=180, max_depth=3, learning_rate=0.04,
-                  subsample=0.9, colsample_bytree=0.9, reg_lambda=2.0,
-                  objective="reg:squarederror", random_state=42,
-                  n_jobs=1, verbosity=0)
-    model_crude = XGBRegressor(**common).fit(x, data[:, 4])
-    model_ss4 = XGBRegressor(**common).fit(x, data[:, 5])
-    return model_crude, model_ss4
-
-# ------------------------------- App layout ----------------------------------
-st.title("E04 Heat Exchanger Digital Twin")
-st.caption("Department of Chemical Engineering | Prediction, fouling monitoring and 3D visualization")
-
-dashboard = st.sidebar.radio(
-    "Select dashboard",
-    ["Prediction", "Soft Sensor", "3D Model"],
-    index=0,
-)
-st.sidebar.header("Operating conditions")
-crude_flow = st.sidebar.number_input("Crude mass flow rate (kg/s)", 1.0, 100.0, 45.0, 0.5)
-ss4_flow = st.sidebar.number_input("SS4 mass flow rate (kg/s)", 1.0, 100.0, 22.5, 0.5)
-crude_in_c = st.sidebar.number_input("Crude inlet temperature (°C)", 20.0, 450.0, 160.0, 1.0)
-ss4_in_c = st.sidebar.number_input("SS4 inlet temperature (°C)", 20.0, 450.0, 320.0, 1.0)
-
-# Keep the previous internal stream mapping unchanged in this interface revision.
-if dashboard == "Prediction":
-    st.header("Prediction Dashboard")
-    st.write("Forward simulation: specify fouling resistance and calculate exchanger performance.")
-    rf_input = st.sidebar.number_input(
-        "Assumed fouling resistance (m² K/W)", 0.0, 0.01, 0.0002, 0.00005, format="%.6f"
-    )
-    try:
-        result = simulate_exchanger(ss4_flow, crude_flow, ss4_in_c, crude_in_c, rf_input)
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Predicted crude outlet", f'{result["ss4_out_c"]:.2f} °C')
-        c2.metric("Predicted SS4 outlet", f'{result["crude_out_c"]:.2f} °C')
-        c3.metric("Predicted heat duty", f'{result["duty_mw"]:.3f} MW')
-        p1, p2, p3 = st.columns(3)
-        p1.metric("Predicted overall U", f'{result["u_w_m2k"]:.1f} W/m² K')
-        p2.metric("Effectiveness", f'{result["effectiveness"]:.3f}')
-        p3.metric("Heat-transfer area", f'{result["area_m2"]:.1f} m²')
-        st.subheader("Predicted stream temperatures")
-        pred_df = pd.DataFrame({
-            "Stream": ["Crude", "SS4"],
-            "Inlet temperature (°C)": [crude_in_c, ss4_in_c],
-            "Predicted outlet temperature (°C)": [result["ss4_out_c"], result["crude_out_c"]],
-        })
-        st.dataframe(pred_df, use_container_width=True, hide_index=True)
-        st.caption("Calculation basis: counter-current effectiveness–NTU model, nominal clean U = 297.4 W/m² K, and lumped fouling resistance.")
-    except Exception as exc:
-        st.error(str(exc))
-
-    st.divider()
-    st.subheader("Cleaning Recommendation — reported benchmark cases")
-    st.caption("These are presentation benchmarks, not newly optimized values for arbitrary operating conditions.")
-    basis = st.selectbox("Optimization basis", [
-        "Economic optimum — baseline case",
-        "Minimum-duty constrained case",
-        "Joint flow-rate and cleaning optimization",
-    ])
-    cases = {
-        "Economic optimum — baseline case": (45.0, 78, "Economic optimum at 45 kg/s."),
-        "Minimum-duty constrained case": (45.0, 53, "45 kg/s case subject to the minimum-duty constraint."),
-        "Joint flow-rate and cleaning optimization": (60.0, 48, "Joint grid-search optimum at 60 kg/s."),
-    }
-    ref_flow, interval, description = cases[basis]
-    st.write(f"Selected crude flow: **{crude_flow:.1f} kg/s** | Benchmark flow: **{ref_flow:.1f} kg/s**")
-    if abs(crude_flow-ref_flow) < 1e-6:
-        elapsed = st.number_input("Days since last cleaning", 0, 1000, 0, 1)
-        remaining = interval-elapsed
-        a, b = st.columns(2)
-        a.metric("Benchmark cleaning interval", f"{interval} days")
-        b.metric("Days remaining", f"{max(0, remaining)} days")
-        if remaining <= 0:
-            st.warning("The benchmark cleaning interval has been reached.")
-        else:
-            st.info(f"Approximately {remaining} operating days remain in this benchmark interval.")
-        st.caption(description)
-    else:
-        st.warning(f"No validated interval is available at {crude_flow:.1f} kg/s for this benchmark. It applies at {ref_flow:.1f} kg/s; no interpolation is performed.")
-
-elif dashboard == "Soft Sensor":
-    st.header("Soft-Sensor Dashboard")
-    st.write("Indirect fouling estimation from outlet-temperature readings compared with a synthetic clean baseline.")
-    st.info("The clean-baseline XGBoost models are trained on synthetic outputs from the simplified exchanger model. They are not trained or validated on live plant historian data.")
-    st.sidebar.subheader("Outlet-temperature readings")
-    crude_out_meas = st.sidebar.number_input("Measured crude outlet temperature (°C)", 0.0, 450.0, 220.45, 0.5)
-    ss4_out_meas = st.sidebar.number_input("Measured SS4 outlet temperature (°C)", 0.0, 450.0, 211.97, 0.5)
-    try:
-        model_crude, model_ss4 = train_clean_baseline_models()
-        x_input = np.array([[crude_flow, ss4_flow, crude_in_c, ss4_in_c]], dtype=float)
-        clean_crude_pred = float(model_crude.predict(x_input)[0])
-        clean_ss4_pred = float(model_ss4.predict(x_input)[0])
-        est = estimate_fouling_from_measurements(
-            crude_flow=ss4_flow, ss4_flow=crude_flow,
-            crude_in_c=ss4_in_c, ss4_in_c=crude_in_c,
-            crude_out_c=ss4_out_meas, ss4_out_c=crude_out_meas,
-            clean_crude_out_c=clean_ss4_pred, clean_ss4_out_c=clean_crude_pred,
-        )
-
-        st.subheader("Outlet-temperature comparison")
-        comp = pd.DataFrame({
-            "Stream": ["Crude", "SS4"],
-            "Clean-baseline outlet (°C)": [clean_crude_pred, clean_ss4_pred],
-            "Entered outlet reading (°C)": [crude_out_meas, ss4_out_meas],
-        })
-        comp["Reading deviation (°C)"] = comp["Entered outlet reading (°C)"] - comp["Clean-baseline outlet (°C)"]
-        st.dataframe(comp, use_container_width=True, hide_index=True)
-        fig = go.Figure()
-        fig.add_trace(go.Bar(name="Clean baseline", x=comp["Stream"], y=comp["Clean-baseline outlet (°C)"]))
-        fig.add_trace(go.Bar(name="Entered reading", x=comp["Stream"], y=comp["Entered outlet reading (°C)"]))
-        fig.update_layout(barmode="group", yaxis_title="Outlet temperature (°C)", height=380)
-        st.plotly_chart(fig, use_container_width=True)
-
-        st.subheader("Estimated fouling condition")
-        a, b, c = st.columns(3)
-        a.metric("Estimated fouling resistance", f'{est["rf_est"]:.6f} m² K/W')
-        b.metric("Estimated dirty overall U", f'{est["u_dirty"]:.1f} W/m² K')
-        c.metric("Clean-baseline overall U", f'{est["u_clean"]:.1f} W/m² K')
-        d, e, f = st.columns(3)
-        d.metric("Energy-balance mismatch", f'{est["balance_error_pct"]:.2f}%')
-        e.metric("Hot-side duty", f'{est["q_hot_mw"]:.3f} MW')
-        f.metric("Cold-side duty", f'{est["q_cold_mw"]:.3f} MW')
-
-        if est["balance_error_pct"] > 5:
-            st.warning("Energy-balance mismatch exceeds 5%. Check readings and steady-state conditions before interpreting the fouling estimate.")
-        if est["rf_est"] < 0:
-            st.warning("Estimated resistance is negative. This indicates model mismatch, measurement noise, or operation outside the baseline range; it is not physical negative fouling.")
-        else:
-            st.success("The estimated additional thermal resistance is non-negative.")
-
-        lower = np.array([40.5, 20.25, 150.0, 310.0])
-        upper = np.array([49.5, 24.75, 170.0, 330.0])
-        if np.any(x_input[0] < lower) or np.any(x_input[0] > upper):
-            st.warning("At least one operating input is outside the synthetic training range; clean-baseline predictions may be unreliable.")
-
-        result_table = pd.DataFrame({
-            "Quantity": ["Clean crude outlet prediction (°C)", "Clean SS4 outlet prediction (°C)",
-                         "Measured crude outlet (°C)", "Measured SS4 outlet (°C)",
-                         "Estimated fouling resistance (m² K/W)", "Dirty overall U (W/m² K)",
-                         "Clean baseline U (W/m² K)", "Energy-balance mismatch (%)"],
-            "Value": [clean_crude_pred, clean_ss4_pred, crude_out_meas, ss4_out_meas,
-                      est["rf_est"], est["u_dirty"], est["u_clean"], est["balance_error_pct"]],
-        })
-        st.download_button("Download soft-sensor results (CSV)",
-                           result_table.to_csv(index=False).encode("utf-8"),
-                           "e04_soft_sensor_results.csv", "text/csv")
-    except Exception as exc:
-        st.error(f"Soft-sensor calculation could not be completed: {exc}")
-        with st.expander("Technical details"):
-            st.code(traceback.format_exc())
-
-else:
-    st.header("3D Model Dashboard")
-    st.write("Explore the schematic E04 shell-and-tube exchanger independently of the prediction and soft-sensor calculations.")
-    rf_view = st.slider("Reference fouling resistance shown in model title (m² K/W)", 0.0, 0.005, 0.0, 0.0001, format="%.4f")
-    st.plotly_chart(build_3d_geometry(rf_view), use_container_width=True, config={"scrollZoom": True})
-    st.markdown(
-        """
-        **Geometry represented**
-        - Shell-and-tube arrangement with one shell pass and four tube passes represented schematically.
-        - Nominal tube count: 888; tube outside diameter: 25.40 mm; exchanger length: 6.09 m.
-        - Nine schematic baffle planes are shown to indicate shell-side flow guidance.
-
-        **Visualization limitation:** this is a schematic geometry view. The displayed reference fouling resistance changes the title only; it does not generate a physical deposit layer or alter tube diameters in the 3D mesh. Use the Prediction and Soft Sensor dashboards for calculated performance and estimated fouling results.
-        """
-    )
-
+tab1,tab2,tab3=st.tabs(["Prediction & Fouling","Soft Sensor","3D Deposit"])
+with tab1:
+    st.subheader("Calculated performance")
+    a=st.columns(5)
+    a[0].metric("Clean duty",f"{clean['Q']/1e6:.3f} MW")
+    a[1].metric("Clean Uo",f"{clean['U']:.1f} W/m²K")
+    a[2].metric("Clean tube ΔP",f"{clean['dP']/1e5:.3f} bar")
+    a[3].metric("Economic interval",f"{tc:.1f} days")
+    a[4].metric("Average cost rate",f"${j:,.0f}/day")
+    if abs(mt-45)<1e-8 and abs(ms-22.5)<1e-8 and abs(Tti-433.15)<1e-6 and abs(Tsi-593.15)<1e-6:
+        foul=hx(.002,p)
+        st.subheader("Nominal report-reference verification")
+        st.dataframe(pd.DataFrame([
+          ["Clean duty (MW)",clean["Q"]/1e6,6.920],
+          ["Clean Uo (W/m²K)",clean["U"],297.4],
+          ["Clean tube ΔP (bar)",clean["dP"]/1e5,.156],
+          ["Fouled duty at Rf=.002 (MW)",foul["Q"]/1e6,6.043],
+          ["Fouled Uo at Rf=.002",foul["U"],188.9],
+          ["Fouled tube ΔP at Rf=.002 (bar)",foul["dP"]/1e5,.226]
+        ],columns=["Quantity","Calculated","Report reference"]),hide_index=True,use_container_width=True)
+    else: st.info("Report-reference values are for 45/22.5 kg/s and inlet temperatures 433.15/593.15 K.")
+    fig=go.Figure();fig.add_scatter(x=t,y=rf*1000,name="Rf");fig.update_layout(xaxis_title="Days",yaxis_title="Rf (10⁻³ m²K/W)",height=300);st.plotly_chart(fig,use_container_width=True)
+    for key,title,ylabel,scale in [("Q","Heat duty","Duty (MW)",1e6),("U","Overall U","Uo (W/m²K)",1),("dP","Tube pressure drop","ΔP (bar)",1e5)]:
+        vals={"Q":q,"U":u,"dP":dp}[key]/scale
+        f=go.Figure();f.add_scatter(x=t,y=vals,name=title);f.update_layout(title=title,xaxis_title="Operating days",yaxis_title=ylabel,height=300);st.plotly_chart(f,use_container_width=True)
+    f=go.Figure();f.add_scatter(x=t,y=[r["Tto"] for r in rows],name="Crude outlet");f.add_scatter(x=t,y=[r["Tso"] for r in rows],name="SS4 outlet");f.update_layout(title="Outlet temperatures",xaxis_title="Operating days",yaxis_title="Temperature (K)",height=300);st.plotly_chart(f,use_container_width=True)
+    st.subheader("Cleaning count scan over selected horizon")
+    scan={}
+    for n in range(0,min(12,int(horizon//(tclean+5))+1)):
+        seg=(horizon-n*tclean)/(n+1)
+        starts=[k*seg+(k-1)*tclean for k in range(1,n+1)] if seg>0 else []
+        tt=np.arange(0,horizon+.125,.25); qt=np.zeros_like(tt)
+        for i,x in enumerate(tt):
+            kk=max([k for k,s in enumerate(starts) if s<=x],default=-1)
+            if kk>=0 and x<starts[kk]+tclean:continue
+            age=x-(starts[kk]+tclean) if kk>=0 else x
+            qt[i]=np.interp(age,t,q)
+        loss=np.trapz(q[0]-qt,tt)*DAY/1e9
+        scan[n]=ce*loss+cclean*n
+    best=min(scan,key=scan.get)
+    st.write(f"Lowest total penalty in this finite-horizon equal-spacing scan: **{best} cleanings**, ${scan[best]:,.0f}.")
+    st.dataframe(pd.DataFrame({"Cleanings":list(scan),"Total penalty (USD)":list(scan.values())}),hide_index=True,use_container_width=True)
+    csv=pd.DataFrame({"time_days":t,"Rf_m2K_W":rf,"duty_W":q,"Uo_W_m2K":u,"tube_dP_Pa":dp,
+      "crude_outlet_K":[r["Tto"] for r in rows],"SS4_outlet_K":[r["Tso"] for r in rows],
+      "deposit_mm":[r["delta"]*1000 for r in rows]}).to_csv(index=False)
+    st.download_button("Download trajectory CSV",csv,"E04_trajectory.csv","text/csv")
+with tab2:
+    st.subheader("Physics-based soft sensor")
+    st.write("Estimate tube-side fouling resistance by inverting the exchanger equations against a measured heat duty. This is a model-based estimator, not a separately trained ML model.")
+    measured=st.number_input("Measured heat duty (MW)",.01,30.,float(clean["Q"]/1e6),.05)
+    if st.button("Estimate Rf"):
+        try:
+            est_rf=estimate_rf(measured*1e6,p); est=hx(est_rf,p)
+            x=st.columns(3);x[0].metric("Estimated Rf",f"{est_rf:.6f} m²K/W");x[1].metric("Deposit thickness",f"{est['delta']*1000:.3f} mm");x[2].metric("Estimated Uo",f"{est['U']:.1f} W/m²K")
+        except Exception as e:st.error(str(e))
+with tab3:
+    st.subheader("Cylindrical tube deposit geometry")
+    rf3=st.slider("Fouling resistance (m²K/W)",0.,.01,.002,.0001,format="%.4f")
+    g=geom(p,rf3);theta=np.linspace(0,2*np.pi,80);z=np.linspace(0,p.L,25);th,zz=np.meshgrid(theta,z)
+    fig=go.Figure()
+    fig.add_surface(x=p.Do/2*np.cos(th),y=p.Do/2*np.sin(th),z=zz,opacity=.2,showscale=False,name="Tube OD")
+    fig.add_surface(x=g["de"]/2*np.cos(th),y=g["de"]/2*np.sin(th),z=zz,opacity=.85,showscale=False,name="Fluid passage")
+    fig.update_layout(scene=dict(aspectmode="data",xaxis_title="m",yaxis_title="m",zaxis_title="Tube length (m)"),height=500)
+    st.plotly_chart(fig,use_container_width=True)
+    st.write(f"Deposit thickness: **{g['delta']*1000:.3f} mm** | Effective ID: **{g['de']*1000:.3f} mm**")
 st.divider()
-st.caption("Model limitation: this app retains the simplified constant-Cp effectiveness–NTU calculation. It is a prototype, not a plant-validated digital twin; the detailed Model B correlations and research-paper property relations are not implemented in this calculation core.")
+st.caption("Scope: single shell pass, four tube passes; Sieder–Tate tube side; Kern shell side; Haaland tube friction; Ebert–Panchal tube-side fouling only. No shell-side fouling or shell-side pressure-drop model. Results are conditional on stated assumptions and are not plant-validated.")
