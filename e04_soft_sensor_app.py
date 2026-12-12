@@ -148,7 +148,7 @@ with tab1:
             if kk>=0 and x<starts[kk]+tclean:continue
             age=x-(starts[kk]+tclean) if kk>=0 else x
             qt[i]=np.interp(age,t,q)
-        loss=np.trapz(q[0]-qt,tt)*DAY/1e9
+        loss=np.trapezoid(q[0]-qt,tt)*DAY/1e9
         scan[n]=ce*loss+cclean*n
     best=min(scan,key=scan.get)
     st.write(f"Lowest total penalty in this finite-horizon equal-spacing scan: **{best} cleanings**, ${scan[best]:,.0f}.")
